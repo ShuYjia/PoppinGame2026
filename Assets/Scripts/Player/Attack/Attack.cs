@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 /// <summary>
@@ -10,6 +11,10 @@ using UnityEngine;
 /// - OnTriggerStay2D（持续接触）：Boar 类接触伤害。每个物理帧都会尝试结算，但目标方的
 ///   「按来源无敌」会把同一物体的连续接触自动限成每 invincibleTime 秒一次
 ///   （来源 = 本组件所在的 GameObject），因此这里不需要自备计时器。
+///
+/// 第三种语义由 <see cref="hitOncePerActivation"/> + <see cref="BeginActivation"/> /
+/// <see cref="EndActivation"/> 提供：一次激活周期内每个目标只结算一次（飞行敌人的突进撞击）。
+/// 关闭开关时行为与原来完全一致，Boar 的持续接触伤害不受影响。
 ///
 /// 来源归一：<see cref="CharacterState.TakeDamage(Attack)"/> 内部把本组件归一到所在
 /// GameObject，因此同一物体上挂的多个 Attack 共用一份无敌冷却（「同一来源」语义）。
@@ -28,9 +33,37 @@ public class Attack : MonoBehaviour
     [Tooltip("造成实际伤害后是否销毁携带本组件的物体（子弹 = true；持续接触类如 Boar = false）。")]
     public bool destroyHostOnHit;
 
+    [Tooltip("一次激活周期内每个目标只结算一次（突进撞击 = true）。\n" +
+             "false 时保持原来的持续接触语义（Boar），由目标的按来源无敌自动限频。\n" +
+             "只有先调用 BeginActivation / EndActivation 的调用方才会受本开关影响。")]
+    public bool hitOncePerActivation;
+
     // 携带本组件的角色自己的状态（Boar 身上那份）；没有就是 null（音波、尖刺等）。
     private CharacterState hostState;
     private bool hostResolved;
+
+    // 本次激活周期内已经真正吃到伤害的目标（键 = 目标 CharacterState 的 instanceID）。
+    private readonly HashSet<int> activationHitTargets = new HashSet<int>();
+
+    /// <summary>
+    /// 开始一次激活周期：清空命中记录并启用组件（突进开始时调用）。
+    /// 启用之前组件处于禁用，<see cref="TryHit"/> 的 enabled 早退会挡住所有伤害。
+    /// </summary>
+    public void BeginActivation()
+    {
+        activationHitTargets.Clear();
+        enabled = true;
+    }
+
+    /// <summary>
+    /// 结束激活周期：清空命中记录并禁用组件（突进结束 / 受击 / 死亡时调用）。
+    /// 禁用后仍可能收到 OnTriggerStay2D（Unity 照样发给禁用的脚本），由 TryHit 的 enabled 早退挡住。
+    /// </summary>
+    public void EndActivation()
+    {
+        activationHitTargets.Clear();
+        enabled = false;
+    }
 
     /// <summary>进入触发区即尝试结算一次（子弹类一次性命中）。</summary>
     private void OnTriggerEnter2D(Collider2D collision)
@@ -46,7 +79,7 @@ public class Attack : MonoBehaviour
 
     /// <summary>
     /// 对碰撞体所属的 CharacterState 结算一次伤害。
-    /// 目标不存在 / 被 owner 排除 / 处于无敌 / 已死亡时不会造成伤害。
+    /// 目标不存在 / 被 owner 排除 / 处于无敌 / 已死亡 / 本次激活周期内已命中时不会造成伤害。
     /// </summary>
     /// <returns>是否真的造成了伤害。</returns>
     private bool TryHit(Collider2D collision)
@@ -73,8 +106,18 @@ public class Attack : MonoBehaviour
         if (owner != null && (target.transform == owner || target.transform.IsChildOf(owner)))
             return false;
 
+        // 一次激活周期内每个目标只结算一次：键用目标角色（不是碰撞体），
+        // 避免同一角色身上多个碰撞体在同一物理步各触发一次。
+        int targetKey = target.gameObject.GetInstanceID();
+        if (hitOncePerActivation && activationHitTargets.Contains(targetKey))
+            return false;
+
+        // 只有真的造成伤害才记账：被闪避 / 无敌挡下时本次不记，之后的重新接触仍有机会命中。
         if (!target.TakeDamage(this))
             return false;
+
+        if (hitOncePerActivation)
+            activationHitTargets.Add(targetKey);
 
         if (destroyHostOnHit)
             Destroy(gameObject);
